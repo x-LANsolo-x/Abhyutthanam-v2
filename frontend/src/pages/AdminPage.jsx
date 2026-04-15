@@ -3,14 +3,16 @@ import {
     Users, Ticket, BarChart2, LogOut, Trash2, RefreshCw,
     Search, Edit3, Save, X, ChevronDown, ChevronUp, AlertTriangle,
     CheckCircle, Calendar, MapPin, Clock, AlignLeft, Hash, Mail, Download,
-    ScanLine, UserCheck, UserPlus, Building2, Link, Palette,
+    ScanLine, UserCheck, UserPlus, Building2, Link, Palette, Database,
 } from 'lucide-react';
 import {
     fetchAdminStats, fetchRegistrations, deleteRegistration,
     fetchAdminEvent, updateAdminEvent, sendTicketEmails, markAttendance,
-    updateEvaluation,
+    updateEvaluation, updateAward, sendTestTicket,
 } from '../services/adminApi';
 import './AdminPage.css';
+import jsPDF from 'jspdf';
+import autoTable from 'jspdf-autotable';
 
 // ── Stat Card ─────────────────────────────────────────────────────────────────
 function StatCard({ icon, label, value, color }) {
@@ -696,6 +698,8 @@ export default function AdminPage({ onLogout }) {
     const [clusterFilter, setClusterFilter] = useState('all');
     const [deptFilter, setDeptFilter] = useState('all');
     const [catFilter, setCatFilter] = useState('all');
+    const [awardFilter, setAwardFilter] = useState('all');
+    const [mentorView, setMentorView] = useState('all'); // 'all' or 'unique'
     const [scanLoading, setScanLoading] = useState(false);
     const [scanResult, setScanResult] = useState(null);
     const [scanLog, setScanLog] = useState([]);
@@ -705,13 +709,24 @@ export default function AdminPage({ onLogout }) {
     const uniqueClusters = [...new Set(regs.map(r => r.cluster).filter(Boolean))].sort();
     const uniqueDepts = [...new Set(regs.map(r => r.department).filter(Boolean))].sort();
     const allCategories = [
-        { id: 'research', label: 'Research' },
-        { id: 'innovation', label: 'Innovators' },
-        { id: 'entrepreneurship', label: 'Entrepreneurship' },
-        { id: 'competitions', label: 'Competitions' },
-        { id: 'patents', label: 'Patents' },
-        { id: 'certifications', label: 'Leadership' },
+        { id: 'research', label: 'Research', icon: '🔬' },
+        { id: 'innovation', label: 'Global Certification', icon: '🎖️' },
+        { id: 'entrepreneurship', label: 'Entrepreneurship', icon: '🚀' },
+        { id: 'competitions', label: 'Competitions', icon: '🏆' },
+        { id: 'patents', label: 'Patents', icon: '📄' },
+        { id: 'leadership', label: 'Leadership', icon: '👥' },
+        { id: 'other', label: 'Exams & Awards', icon: '🏅' },
     ];
+    // Maps each category type to the primary name field in cat.data
+    const CAT_NAME_FIELD = {
+        research: 'research_name',
+        innovation: 'cert_title',
+        entrepreneurship: 'startup_name',
+        competitions: 'comp_name',
+        patents: 'patent_title',
+        leadership: 'club_name',
+        other: 'award_name',
+    };
 
     const load = useCallback(async () => {
         setLoading(true); setError('');
@@ -784,22 +799,76 @@ export default function AdminPage({ onLogout }) {
     };
 
     const approvedRegs = regs.filter(r => {
-        return Array.isArray(r.categories) && r.categories.some(c => {
-            const effectiveStatus = c.status || r.evaluation_status || 'Pending';
-            return effectiveStatus === 'Approved';
-        });
+        const glob = (r.evaluation_status || '').trim().toUpperCase();
+        const hasApprovedCat = Array.isArray(r.categories) && r.categories.some(c => (c.status || '').trim().toUpperCase() === 'APPROVED');
+        return glob === 'APPROVED' || hasApprovedCat;
     });
+
+    const totalApprovedEntries = approvedRegs.length;
+
     const baseRegs = activeTab === 'approved' ? approvedRegs : regs;
+
+    // Extract faculty mentors from approved categories
+    const facultyMentors = [];
+    const uniqueMentorCodes = new Set();
+    
+    // Always use 'regs' (all registrations) but filter by 'Approved' status inside
+    // to ensure the count doesn't change when flipping between All/Approved tabs
+    regs.forEach(r => {
+        if (Array.isArray(r.categories)) {
+            r.categories.forEach(cat => {
+                const effectiveStatus = cat.status || r.evaluation_status || 'Pending';
+                if (effectiveStatus === 'Approved' && cat.data && cat.data.mentored_by) {
+                    const field = CAT_NAME_FIELD[cat.type];
+                    const projectTitle = field && cat.data ? cat.data[field] : '—';
+                    
+                    facultyMentors.push({
+                        id: `${r.id}-${cat.type}`,
+                        regId: r.id, 
+                        facultyName: cat.data.faculty_name,
+                        facultyEcode: cat.data.faculty_ecode,
+                        studentName: r.name,
+                        projectTitle: projectTitle,
+                        category: (cat.type || '').charAt(0).toUpperCase() + (cat.type || '').slice(1),
+                        categoryRaw: cat.type,
+                        categoryIndex: r.categories.findIndex(c => c === cat),
+                        award: cat.award,
+                        facultyAward: cat.faculty_award
+                    });
+                    if (cat.data.faculty_ecode) uniqueMentorCodes.add(cat.data.faculty_ecode.trim().toUpperCase());
+                }
+            });
+        }
+    });
+
+    const uniqueMentorsMap = {};
+    facultyMentors.forEach(m => {
+        const key = (m.facultyEcode || m.facultyName || 'N/A').trim().toUpperCase();
+        if (!uniqueMentorsMap[key]) {
+            uniqueMentorsMap[key] = {
+                facultyName: m.facultyName,
+                facultyEcode: m.facultyEcode,
+                mentorships: []
+            };
+        }
+        uniqueMentorsMap[key].mentorships.push(m);
+    });
+    const uniqueMentorsList = Object.values(uniqueMentorsMap);
 
     const filtered = baseRegs
         .filter((r) => {
             const q = search.toLowerCase();
             const textMatch = (
-                r.name.toLowerCase().includes(q) ||
-                r.email.toLowerCase().includes(q) ||
+                (r.name || '').toLowerCase().includes(q) ||
+                (r.email || '').toLowerCase().includes(q) ||
                 (r.uid || '').toLowerCase().includes(q) ||
                 (r.department || '').toLowerCase().includes(q) ||
-                (r.cluster || '').toLowerCase().includes(q)
+                (r.cluster || '').toLowerCase().includes(q) ||
+                (Array.isArray(r.categories) && r.categories.some(cat => {
+                    const field = CAT_NAME_FIELD[cat.type];
+                    const val = field && cat.data ? cat.data[field] : '';
+                    return (val || '').toLowerCase().includes(q);
+                }))
             );
             const attendMatch =
                 attendFilter === 'all' ? true :
@@ -808,10 +877,27 @@ export default function AdminPage({ onLogout }) {
 
             const clusterMatch = clusterFilter === 'all' ? true : r.cluster === clusterFilter;
             const deptMatch = deptFilter === 'all' ? true : r.department === deptFilter;
-            const catMatch = catFilter === 'all' ? true :
-                (Array.isArray(r.categories) && r.categories.some(c => c.type === catFilter));
+            const catMatch = catFilter === 'all'
+                ? (activeTab === 'approved'
+                    ? Array.isArray(r.categories) && r.categories.some(c => c.status === 'Approved')
+                    : true)
+                : catFilter === 'misc'
+                    ? (Array.isArray(r.categories) && r.categories.some(c =>
+                        !allCategories.some(ac => ac.id === c.type) &&
+                        (activeTab === 'approved' ? c.status === 'Approved' : true)
+                    ))
+                    : (Array.isArray(r.categories) && r.categories.some(c =>
+                        c.type === catFilter &&
+                        (activeTab === 'approved' ? c.status === 'Approved' : true)
+                    ));
 
-            return textMatch && attendMatch && clusterMatch && deptMatch && catMatch;
+            const awardMatch = activeTab !== 'approved' || awardFilter === 'all' ? true :
+                (Array.isArray(r.categories) && r.categories.some(c =>
+                    c.status === 'Approved' &&
+                    (awardFilter === 'none' ? !c.award : c.award === awardFilter)
+                ));
+
+            return textMatch && attendMatch && clusterMatch && deptMatch && catMatch && awardMatch;
         })
         .sort((a, b) => {
             const av = a[sortKey] || '';
@@ -833,7 +919,7 @@ export default function AdminPage({ onLogout }) {
     const paginated = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
 
     // Reset to page 1 whenever search / filter / sort changes
-    useEffect(() => { setPage(1); }, [search, attendFilter, clusterFilter, deptFilter, catFilter, sortKey, sortAsc]);
+    useEffect(() => { setPage(1); }, [search, attendFilter, clusterFilter, deptFilter, catFilter, awardFilter, sortKey, sortAsc]);
 
     // ── Delete ─────────────────────────────────────────────────────────────────
     const handleDelete = async () => {
@@ -913,27 +999,124 @@ export default function AdminPage({ onLogout }) {
         }
     };
 
-    const handleExportCSV = () => {
-        const headers = ['Name', 'Email', 'UID/EID', 'Department', 'Cluster', 'Categories Applied', 'Registered At', 'Ticket Sent', 'Overall Status', 'Attendance'];
+    const handleCategoryAwardUpdate = async (regId, categoryIndex, award) => {
+        try {
+            const { data } = await updateAward(regId, award, categoryIndex);
+            if (data.success) {
+                const updateReg = (r) => {
+                    if (r.id !== regId) return r;
+                    const newCats = [...r.categories];
+                    newCats[categoryIndex] = { ...newCats[categoryIndex], award };
+                    return { ...r, categories: newCats };
+                };
+                setRegs((prev) => prev.map(updateReg));
+                setViewTarget((prev) => prev ? updateReg(prev) : prev);
+            }
+        } catch (err) {
+            console.error('Failed to update award:', err);
+            alert('Failed to update award selection');
+        }
+    };
 
-        const rows = filtered.map(r => {
-            const categoriesStr = Array.isArray(r.categories)
-                ? r.categories.map(c => `${c.type} (${c.status || 'Pending'})`).join('; ')
-                : '';
-            const attended = r.attended_at ? 'Present' : 'Absent';
-            const ticket = r.ticket_sent_at ? 'Yes' : 'No';
-            return [
-                `"${(r.name || '').replace(/"/g, '""')}"`,
-                `"${(r.email || '').replace(/"/g, '""')}"`,
-                `"${(r.uid || '').replace(/"/g, '""')}"`,
-                `"${(r.department || '').replace(/"/g, '""')}"`,
-                `"${(r.cluster || '').replace(/"/g, '""')}"`,
-                `"${categoriesStr.replace(/"/g, '""')}"`,
-                `"${new Date(r.created_at).toLocaleString()}"`,
-                `"${ticket}"`,
-                `"${(r.evaluation_status || 'Pending').replace(/"/g, '""')}"`,
-                `"${attended}"`
-            ].join(',');
+    const handleFacultyAwardUpdate = async (regId, categoryIndex, award) => {
+        try {
+            const { data } = await updateAward(regId, award, categoryIndex, true);
+            if (data.success) {
+                const updateReg = (r) => {
+                    if (r.id !== regId) return r;
+                    const newCats = [...r.categories];
+                    newCats[categoryIndex] = { ...newCats[categoryIndex], faculty_award: award };
+                    return { ...r, categories: newCats };
+                };
+                setRegs((prev) => prev.map(updateReg));
+                setViewTarget((prev) => prev ? updateReg(prev) : prev);
+            }
+        } catch (err) {
+            console.error('Failed to update faculty award:', err);
+            alert('Failed to update faculty award selection');
+        }
+    };
+
+    const exportToCSV = (data, filename, customHeaders = null) => {
+        const standardHeaders = [
+            'Name', 'Email', 'UID/EID', 'Department', 'Cluster',
+            'Category Type', 'Category Status', 'Title / Name', 'Prize Money',
+            'Registered At', 'Ticket Sent', 'Overall Status', 'Award / Grant Type', 'Attendance'
+        ];
+        const headers = customHeaders || standardHeaders;
+
+        const rows = [];
+        data.forEach(r => {
+            // Handle Faculty Mentors specifically
+            if (customHeaders && customHeaders.includes('Faculty Name')) {
+                rows.push([
+                    `"${(r.facultyName || '').replace(/"/g, '""')}"`,
+                    `"${(r.facultyEcode || '—').replace(/"/g, '""')}"`,
+                    `"${(r.studentName || '').replace(/"/g, '""')}"`,
+                    `"${(r.category || '').replace(/"/g, '""')}"`,
+                    `"${(r.facultyAward || '—').replace(/\+/g, ' + ').replace(/\b\w/g, l => l.toUpperCase()).replace(/"/g, '""')}"`
+                ].join(','));
+                return;
+            }
+
+            if (Array.isArray(r.categories) && r.categories.length > 0) {
+                // Filter categories based on current tab/filter for accuracy
+                const targetCats = r.categories.filter(cat => {
+                    const catMatch = catFilter === 'all' ? true :
+                        catFilter === 'misc' ? !allCategories.some(ac => ac.id === cat.type) :
+                        cat.type === catFilter;
+                    const approvedMatch = activeTab === 'approved' ? cat.status === 'Approved' : true;
+                    return catMatch && approvedMatch;
+                });
+
+                if (targetCats.length === 0 && (catFilter !== 'all' || activeTab === 'approved')) return;
+
+                (targetCats.length > 0 ? targetCats : [null]).forEach(cat => {
+                    const fieldStr = cat ? CAT_NAME_FIELD[cat.type] : null;
+                    const titleNameStr = (cat && fieldStr && cat.data && cat.data[fieldStr])
+                        ? String(cat.data[fieldStr])
+                        : '—';
+
+                    const awardVal = cat ? (cat.award || '—')
+                        .replace(/\+/g, ' + ')
+                        .replace(/\b\w/g, l => l.toUpperCase()) : '—';
+
+                    const prizeMoneyVal = cat && cat.type === 'competitions' && cat.data && cat.data.prize_money 
+                        ? String(cat.data.prize_money) 
+                        : '—';
+
+                    rows.push([
+                        `"${(r.name || '').replace(/"/g, '""')}"`,
+                        `"${(r.email || '').replace(/"/g, '""')}"`,
+                        `"${(r.uid || '').replace(/"/g, '""')}"`,
+                        `"${(r.department || '').replace(/"/g, '""')}"`,
+                        `"${(r.cluster || '').replace(/"/g, '""')}"`,
+                        `"${cat ? (cat.type || '').charAt(0).toUpperCase() + (cat.type || '').slice(1) : '—'}"`,
+                        `"${cat ? (cat.status || 'Pending').replace(/"/g, '""') : '—'}"`,
+                        `"${titleNameStr.replace(/"/g, '""')}"`,
+                        `"${prizeMoneyVal.replace(/"/g, '""')}"`,
+                        `"${new Date(r.created_at).toLocaleString()}"`,
+                        `"${r.ticket_sent_at ? 'Yes' : 'No'}"`,
+                        `"${(r.evaluation_status || 'Pending').replace(/"/g, '""')}"`,
+                        `"${awardVal.replace(/"/g, '""')}"`,
+                        `"${r.attended_at ? 'Present' : 'Absent'}"`
+                    ].join(','));
+                });
+            } else if (activeTab !== 'approved' && catFilter === 'all') {
+                rows.push([
+                    `"${(r.name || '').replace(/"/g, '""')}"`,
+                    `"${(r.email || '').replace(/"/g, '""')}"`,
+                    `"${(r.uid || '').replace(/"/g, '""')}"`,
+                    `"${(r.department || '').replace(/"/g, '""')}"`,
+                    `"${(r.cluster || '').replace(/"/g, '""')}"`,
+                    '"—"', '"—"', '"—"', '"—"',
+                    `"${new Date(r.created_at).toLocaleString()}"`,
+                    `"${r.ticket_sent_at ? 'Yes' : 'No'}"`,
+                    `"${(r.evaluation_status || 'Pending').replace(/"/g, '""')}"`,
+                    '"None"',
+                    `"${r.attended_at ? 'Present' : 'Absent'}"`
+                ].join(','));
+            }
         });
 
         const csvString = [headers.join(','), ...rows].join('\n');
@@ -941,13 +1124,34 @@ export default function AdminPage({ onLogout }) {
         const url = URL.createObjectURL(blob);
         const link = document.createElement("a");
         link.setAttribute("href", url);
-        link.setAttribute("download", `Approved_Participants_${new Date().toISOString().slice(0, 10)}.csv`);
+        link.setAttribute("download", `${filename.replace('.csv', '')}_${new Date().toISOString().slice(0, 10)}.csv`);
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
     };
 
+    const handleExportCSV = () => exportToCSV(filtered, 'Filtered_Participants');
+    const handleExportAllCSV = () => exportToCSV(regs, 'All_Participants');
+
     // ── Sort icon helper ───────────────────────────────────────────────────────
+    const handleSendTestTicket = async () => {
+        const email = prompt("Enter email address for test ticket:", "praveen.n@cuchd.in");
+        if (!email) return;
+        
+        try {
+            setSendingTickets(true);
+            const { data } = await sendTestTicket(email);
+            if (data.success) {
+                alert(`Success: ${data.message}`);
+            }
+        } catch (err) {
+            console.error('Test ticket error:', err);
+            alert(err.response?.data?.error || 'Failed to send test ticket');
+        } finally {
+            setSendingTickets(false);
+        }
+    };
+
     const SortIcon = ({ col }) => sortKey === col
         ? (sortAsc ? <ChevronUp size={14} /> : <ChevronDown size={14} />)
         : <ChevronDown size={14} style={{ opacity: .3 }} />;
@@ -1039,7 +1243,7 @@ export default function AdminPage({ onLogout }) {
                         onClick={() => setActiveTab('approved')}
                         id="tab-approved"
                     >
-                        <CheckCircle size={16} /> Approved ({approvedRegs.length})
+                        <CheckCircle size={16} /> Approved ({totalApprovedEntries})
                     </button>
                     <button
                         className={`admin-tab ${activeTab === 'attendance' ? 'active' : ''}`}
@@ -1050,6 +1254,13 @@ export default function AdminPage({ onLogout }) {
                         {displayAttendedCount > 0 && (
                             <span className="admin-tab-badge" style={{ background: '#34a853' }}>{displayAttendedCount}</span>
                         )}
+                    </button>
+                    <button
+                        className={`admin-tab ${activeTab === 'mentors' ? 'active' : ''}`}
+                        onClick={() => setActiveTab('mentors')}
+                        id="tab-mentors"
+                    >
+                        <UserPlus size={16} /> Faculty Mentors ({uniqueMentorCodes.size})
                     </button>
                     <button
                         className={`admin-tab ${activeTab === 'analytics' ? 'active' : ''}`}
@@ -1075,7 +1286,7 @@ export default function AdminPage({ onLogout }) {
                             <div className="admin-search-wrap">
                                 <Search size={16} className="admin-search-icon" />
                                 <input
-                                    type="search"
+                                    type="text"
                                     className="admin-search-input"
                                     placeholder="Search by name, email, phone, department, cluster…"
                                     value={search}
@@ -1096,8 +1307,11 @@ export default function AdminPage({ onLogout }) {
                                     onChange={(e) => setDeptFilter(e.target.value)}
                                     id="filter-dept"
                                 >
-                                    <option value="all">🏢 All Departments</option>
-                                    {uniqueDepts.map(d => <option key={d} value={d}>{d}</option>)}
+                                    <option value="all">All Departments ({baseRegs.length})</option>
+                                    {uniqueDepts.map(d => {
+                                        const count = baseRegs.filter(r => r.department === d).length;
+                                        return <option key={d} value={d}>{d} ({count})</option>;
+                                    })}
                                 </select>
 
                                 <select
@@ -1106,8 +1320,11 @@ export default function AdminPage({ onLogout }) {
                                     onChange={(e) => setClusterFilter(e.target.value)}
                                     id="filter-cluster"
                                 >
-                                    <option value="all">📍 All Clusters</option>
-                                    {uniqueClusters.map(c => <option key={c} value={c}>{c}</option>)}
+                                    <option value="all">All Clusters ({baseRegs.length})</option>
+                                    {uniqueClusters.map(c => {
+                                        const count = baseRegs.filter(r => r.cluster === c).length;
+                                        return <option key={c} value={c}>{c} ({count})</option>;
+                                    })}
                                 </select>
 
                                 <select
@@ -1116,10 +1333,36 @@ export default function AdminPage({ onLogout }) {
                                     onChange={(e) => setCatFilter(e.target.value)}
                                     id="filter-category"
                                 >
-                                    <option value="all">🏆 All Categories</option>
-                                    {allCategories.map(c => <option key={c.id} value={c.id}>{c.label}</option>)}
+                                    <option value="all">All Categories ({baseRegs.reduce((sum, r) => sum + (Array.isArray(r.categories) ? r.categories.filter(cat => activeTab === 'approved' ? ((cat.status || '').trim().toUpperCase() === 'APPROVED' || (r.evaluation_status || '').trim().toUpperCase() === 'APPROVED') : true).length : 0), 0)})</option>
+                                    {allCategories.map(c => {
+                                        const count = baseRegs.reduce((sum, r) => sum + (Array.isArray(r.categories) ? r.categories.filter(cat => (cat.type || '').toLowerCase() === c.id.toLowerCase() && (activeTab === 'approved' ? ((cat.status || '').trim().toUpperCase() === 'APPROVED' || (r.evaluation_status || '').trim().toUpperCase() === 'APPROVED') : true)).length : 0), 0);
+                                        return count > 0 ? <option key={c.id} value={c.id}>{c.label} ({count})</option> : null;
+                                    })}
+                                    {(() => {
+                                        const catIds = allCategories.map(c => c.id);
+                                        const miscCount = baseRegs.reduce((sum, r) => sum + (Array.isArray(r.categories) ? r.categories.filter(cat => !catIds.includes(cat.type) && (activeTab === 'approved' ? ((cat.status || '').trim().toUpperCase() === 'APPROVED' || (r.evaluation_status || '').trim().toUpperCase() === 'APPROVED') : true)).length : 0), 0);
+                                        return miscCount > 0 ? <option value="misc">Miscellaneous ({miscCount})</option> : null;
+                                    })()}
                                 </select>
                             </div>
+
+                            {/* Award filter — Approved tab only */}
+                            {activeTab === 'approved' && (
+                                <div className="admin-filters-grid" style={{ marginTop: 8 }}>
+                                    <select
+                                        className="admin-select-sm"
+                                        value={awardFilter}
+                                        onChange={(e) => setAwardFilter(e.target.value)}
+                                        id="filter-award"
+                                        style={{ minWidth: 200 }}
+                                    >
+                                        <option value="all">All Awards ({baseRegs.reduce((sum, r) => sum + (Array.isArray(r.categories) ? r.categories.filter(c => ((c.status || '').trim().toUpperCase() === 'APPROVED' || (r.evaluation_status || '').trim().toUpperCase() === 'APPROVED')).length : 0), 0)})</option>
+                                        <option value="momento">Getting Momento ({baseRegs.reduce((sum, r) => sum + (Array.isArray(r.categories) ? r.categories.filter(c => ((c.status || '').trim().toUpperCase() === 'APPROVED' || (r.evaluation_status || '').trim().toUpperCase() === 'APPROVED') && c.award?.includes('momento')).length : 0), 0)})</option>
+                                        <option value="certificate">Getting Certificate ({baseRegs.reduce((sum, r) => sum + (Array.isArray(r.categories) ? r.categories.filter(c => ((c.status || '').trim().toUpperCase() === 'APPROVED' || (r.evaluation_status || '').trim().toUpperCase() === 'APPROVED') && c.award?.includes('certificate')).length : 0), 0)})</option>
+                                        <option value="none">Award Not Yet Assigned ({baseRegs.reduce((sum, r) => sum + (Array.isArray(r.categories) ? r.categories.filter(c => ((c.status || '').trim().toUpperCase() === 'APPROVED' || (r.evaluation_status || '').trim().toUpperCase() === 'APPROVED') && !c.award).length : 0), 0)})</option>
+                                    </select>
+                                </div>
+                            )}
 
                             <div className="attend-filter-pills">
                                 <button
@@ -1138,30 +1381,42 @@ export default function AdminPage({ onLogout }) {
                                     id="filter-absent"
                                 >⬜ Absent ({baseRegs.filter(r => !r.attended_at).length})</button>
                             </div>
-                            {activeTab === 'approved' && (
-                                <>
-                                    <button
-                                        className="btn btn-sm"
-                                        style={{ background: '#0f9d58', color: 'white', border: 'none', gap: 6 }}
-                                        onClick={handleExportCSV}
-                                        disabled={filtered.length === 0}
-                                        id="btn-export-csv"
-                                        title={filtered.length === 0 ? 'No data to export' : `Export ${filtered.length} visible rows to Excel (CSV)`}
-                                    >
-                                        <Download size={14} /> Export CSV
-                                    </button>
-                                    <button
-                                        className="btn btn-sm"
-                                        style={{ background: '#1a73e8', color: 'white', border: 'none', gap: 6 }}
-                                        onClick={() => setShowSendTicketsModal(true)}
-                                        disabled={baseRegs.length === 0}
-                                        id="btn-send-tickets"
-                                        title={baseRegs.length === 0 ? 'No approved registrations to send tickets to' : `Send tickets to ${baseRegs.length} approved participants`}
-                                    >
-                                        <Mail size={14} /> Send Tickets
-                                    </button>
-                                </>
-                            )}
+                            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                                <button
+                                    className="btn btn-sm"
+                                    style={{ background: '#0f9d58', color: 'white', border: 'none', gap: 6 }}
+                                    onClick={handleExportCSV}
+                                    disabled={filtered.length === 0}
+                                    id="btn-export-csv"
+                                    title={filtered.length === 0 ? 'No data to export' : `Export ${filtered.length} visible rows to Excel (CSV)`}
+                                >
+                                    <Download size={14} /> Export Filtered
+                                </button>
+                                <button
+                                    className="btn btn-sm"
+                                    style={{ background: '#34a853', color: 'white', border: 'none', gap: 6 }}
+                                    onClick={handleExportAllCSV}
+                                    disabled={regs.length === 0}
+                                    id="btn-export-all"
+                                    title={regs.length === 0 ? 'No registrations to export' : `Export all ${regs.length} registrations to Excel (CSV)`}
+                                >
+                                    <Database size={14} /> Export All
+                                </button>
+                                {activeTab === 'approved' && (
+                                    <>
+                                        <button
+                                            className="btn btn-sm"
+                                            style={{ background: '#1a73e8', color: 'white', border: 'none', gap: 6 }}
+                                            onClick={() => setShowSendTicketsModal(true)}
+                                            disabled={baseRegs.length === 0}
+                                            id="btn-send-tickets"
+                                            title={baseRegs.length === 0 ? 'No approved registrations to send tickets to' : `Send tickets to ${baseRegs.length} approved participants`}
+                                        >
+                                            <Mail size={14} /> Send Tickets
+                                        </button>
+                                    </>
+                                )}
+                            </div>
                             <button className="btn btn-secondary btn-sm" onClick={load} id="btn-refresh">
                                 <RefreshCw size={14} /> Refresh
                             </button>
@@ -1189,19 +1444,25 @@ export default function AdminPage({ onLogout }) {
                                             <th onClick={() => toggleSort('name')} className="sortable">
                                                 Name <SortIcon col="name" />
                                             </th>
-                                            <th onClick={() => toggleSort('email')} className="sortable">
-                                                Email <SortIcon col="email" />
-                                            </th>
+                                            {activeTab !== 'approved' && (
+                                                <th onClick={() => toggleSort('email')} className="sortable">
+                                                    Email <SortIcon col="email" />
+                                                </th>
+                                            )}
                                             <th onClick={() => toggleSort('uid')} className="sortable">
-                                                UID / EID <SortIcon col="uid" />
+                                                {activeTab === 'approved' ? 'UID / Email' : 'UID / EID'} <SortIcon col="uid" />
                                             </th>
                                             <th>Department & Cluster</th>
-                                            <th>Categories Applied</th>
-                                            <th onClick={() => toggleSort('created_at')} className="sortable">
-                                                Registered At <SortIcon col="created_at" />
-                                            </th>
+                                            <th>{activeTab === 'approved' ? 'Approved Categories' : 'Categories Applied'}</th>
+                                            <th>Title / Name</th>
+                                            {activeTab !== 'approved' && (
+                                                <th onClick={() => toggleSort('created_at')} className="sortable">
+                                                    Registered At <SortIcon col="created_at" />
+                                                </th>
+                                            )}
                                             <th>Ticket Sent</th>
-                                            <th>Evaluation</th>
+                                            {activeTab !== 'approved' && <th>Evaluation</th>}
+                                            <th>Award / Grant</th>
                                             <th>Attendance</th>
                                             <th className="admin-th-action">Action</th>
                                         </tr>
@@ -1216,8 +1477,15 @@ export default function AdminPage({ onLogout }) {
                                                     </div>
                                                     <span>{r.name}</span>
                                                 </td>
-                                                <td className="admin-td-email">{r.email}</td>
-                                                <td>{r.uid || <span className="text-muted">—</span>}</td>
+                                                {activeTab !== 'approved' && (
+                                                    <td className="admin-td-email">{r.email}</td>
+                                                )}
+                                                <td>
+                                                    {r.uid || <span className="text-muted">—</span>}
+                                                    {activeTab === 'approved' && (
+                                                        <div style={{ fontSize: '11px', color: '#5f6368', marginTop: '2px' }}>{r.email}</div>
+                                                    )}
+                                                </td>
                                                 <td>
                                                     {r.department || <span className="admin-td-empty">—</span>}
                                                     {r.cluster && <><br /><small className="text-muted">{r.cluster}</small></>}
@@ -1225,10 +1493,22 @@ export default function AdminPage({ onLogout }) {
                                                 <td>
                                                     {Array.isArray(r.categories) && r.categories.length > 0 ? (
                                                         <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', maxWidth: '180px' }}>
-                                                            {r.categories.map((cat, idx) => (
+                                                            {r.categories
+                                                                .filter(cat => {
+                                                                    const catFilterMatch =
+                                                                        catFilter === 'all' ? true :
+                                                                        catFilter === 'misc' ? !allCategories.some(ac => ac.id === cat.type) :
+                                                                        cat.type === catFilter;
+                                                                    const approvedMatch = activeTab === 'approved' ? cat.status === 'Approved' : true;
+                                                                    return catFilterMatch && approvedMatch;
+                                                                })
+                                                                .map((cat, idx) => (
                                                                 <span key={idx} style={{
-                                                                    padding: '2px 6px', background: '#f1f3f4', color: '#3c4043',
-                                                                    border: '1px solid #dadce0', borderRadius: '4px', fontSize: '11px', whiteSpace: 'nowrap'
+                                                                    padding: '2px 6px',
+                                                                    background: activeTab === 'approved' ? '#e6f4ea' : '#f1f3f4',
+                                                                    color: activeTab === 'approved' ? '#137333' : '#3c4043',
+                                                                    border: `1px solid ${activeTab === 'approved' ? '#ceead6' : '#dadce0'}`,
+                                                                    borderRadius: '4px', fontSize: '11px', whiteSpace: 'nowrap', fontWeight: activeTab === 'approved' ? 600 : 400
                                                                 }}>
                                                                     {(cat.type || '').charAt(0).toUpperCase() + (cat.type || '').slice(1)}
                                                                 </span>
@@ -1238,7 +1518,37 @@ export default function AdminPage({ onLogout }) {
                                                         <span className="text-muted">—</span>
                                                     )}
                                                 </td>
-                                                <td className="admin-td-date">{formatDate(r.created_at)}</td>
+                                                {/* Title / Name column */}
+                                                <td style={{ maxWidth: 200 }}>
+                                                    {Array.isArray(r.categories) && r.categories.length > 0 ? (
+                                                        <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                                                            {r.categories
+                                                                .filter(cat => {
+                                                                    const catFilterMatch =
+                                                                        catFilter === 'all' ? true :
+                                                                        catFilter === 'misc' ? !allCategories.some(ac => ac.id === cat.type) :
+                                                                        cat.type === catFilter;
+                                                                    const approvedMatch = activeTab === 'approved' ? cat.status === 'Approved' : true;
+                                                                    return catFilterMatch && approvedMatch;
+                                                                })
+                                                                .map((cat, idx) => {
+                                                                    const nameField = CAT_NAME_FIELD[cat.type];
+                                                                    const nameVal = nameField && cat.data ? cat.data[nameField] : null;
+                                                                    return nameVal ? (
+                                                                        <span key={idx} title={nameVal} style={{
+                                                                            fontSize: '12px', color: '#202124',
+                                                                            display: 'block', whiteSpace: 'nowrap',
+                                                                            overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: 200
+                                                                        }}>{nameVal}</span>
+                                                                    ) : <span key={idx} className="text-muted" style={{ fontSize: '12px' }}>—</span>;
+                                                                })
+                                                            }
+                                                        </div>
+                                                    ) : <span className="text-muted">—</span>}
+                                                </td>
+                                                {activeTab !== 'approved' && (
+                                                    <td className="admin-td-date">{formatDate(r.created_at)}</td>
+                                                )}
                                                 <td>
                                                     {r.ticket_sent_at ? (
                                                         <span className="text-success" title={formatDate(r.ticket_sent_at)}>✅ Yes</span>
@@ -1246,31 +1556,84 @@ export default function AdminPage({ onLogout }) {
                                                         <span className="text-muted">❌ No</span>
                                                     )}
                                                 </td>
+                                                {activeTab !== 'approved' && (
+                                                    <td>
+                                                        {Array.isArray(r.categories) && r.categories
+                                                            .map((cat, idx) => ({ cat, idx }))
+                                                            .filter(({ cat }) =>
+                                                                catFilter === 'all' ? true :
+                                                                catFilter === 'misc' ? !allCategories.some(ac => ac.id === cat.type) :
+                                                                cat.type === catFilter
+                                                            )
+                                                            .map(({ cat, idx }) => (
+                                                            <div key={idx} style={{ marginBottom: '6px' }}>
+                                                                <div style={{ fontSize: '11px', color: '#5f6368', marginBottom: '2px', textTransform: 'capitalize' }}>
+                                                                    {cat.type}
+                                                                </div>
+                                                                <select
+                                                                    className={`admin-select-sm evaluation-select evaluation-status-${(cat.status || r.evaluation_status || 'Pending').toLowerCase()}`}
+                                                                    value={cat.status || r.evaluation_status || 'Pending'}
+                                                                    onChange={(e) => handleCategoryEvaluationUpdate(r.id, idx, e.target.value)}
+                                                                    style={{
+                                                                        fontSize: '11px',
+                                                                        padding: '4px 6px',
+                                                                        borderRadius: '4px',
+                                                                        border: '1px solid #dadce0',
+                                                                        background: cat.status === 'Approved' ? '#e6f4ea' : cat.status === 'Rejected' ? '#fce8e6' : '#fff',
+                                                                        color: cat.status === 'Approved' ? '#137333' : cat.status === 'Rejected' ? '#c5221f' : '#202124',
+                                                                        fontWeight: 600,
+                                                                        cursor: 'pointer',
+                                                                        width: '100%'
+                                                                    }}
+                                                                >
+                                                                    <option value="Pending">🕒 Pending</option>
+                                                                    <option value="Approved">✅ Approved</option>
+                                                                    <option value="Rejected">❌ Rejected</option>
+                                                                </select>
+                                                            </div>
+                                                        ))}
+                                                    </td>
+                                                )}
                                                 <td>
-                                                    {Array.isArray(r.categories) && r.categories.map((cat, idx) => (
+                                                    {Array.isArray(r.categories) && r.categories
+                                                        .map((cat, idx) => ({ cat, idx }))
+                                                        .filter(({ cat }) => {
+                                                            const catFilterMatch =
+                                                                catFilter === 'all' ? true :
+                                                                catFilter === 'misc' ? !allCategories.some(ac => ac.id === cat.type) :
+                                                                cat.type === catFilter;
+                                                            const approvedMatch = activeTab === 'approved' ? cat.status === 'Approved' : true;
+                                                            return catFilterMatch && approvedMatch;
+                                                        })
+                                                        .map(({ cat, idx }) => (
                                                         <div key={idx} style={{ marginBottom: '6px' }}>
                                                             <div style={{ fontSize: '11px', color: '#5f6368', marginBottom: '2px', textTransform: 'capitalize' }}>
                                                                 {cat.type}
                                                             </div>
                                                             <select
-                                                                className={`admin-select-sm evaluation-select evaluation-status-${(cat.status || r.evaluation_status || 'Pending').toLowerCase()}`}
-                                                                value={cat.status || r.evaluation_status || 'Pending'}
-                                                                onChange={(e) => handleCategoryEvaluationUpdate(r.id, idx, e.target.value)}
+                                                                className="admin-select-sm"
+                                                                value={cat.award || ''}
+                                                                onChange={(e) => handleCategoryAwardUpdate(r.id, idx, e.target.value)}
                                                                 style={{
                                                                     fontSize: '11px',
                                                                     padding: '4px 6px',
                                                                     borderRadius: '4px',
                                                                     border: '1px solid #dadce0',
-                                                                    background: cat.status === 'Approved' ? '#e6f4ea' : cat.status === 'Rejected' ? '#fce8e6' : '#fff',
-                                                                    color: cat.status === 'Approved' ? '#137333' : cat.status === 'Rejected' ? '#c5221f' : '#202124',
-                                                                    fontWeight: 600,
+                                                                    background: cat.award ? '#f8f9fa' : '#fff',
                                                                     cursor: 'pointer',
-                                                                    width: '100%'
+                                                                    width: '100.2%'
                                                                 }}
                                                             >
-                                                                <option value="Pending">🕒 Pending</option>
-                                                                <option value="Approved">✅ Approved</option>
-                                                                <option value="Rejected">❌ Rejected</option>
+                                                                <option value="">— Select Award —</option>
+                                                                <option value="certificate">Certificate</option>
+                                                                <option value="momento">Momento</option>
+                                                                {/* <option value="medal">Medal</option> */}
+                                                                {/* <option value="badge">Badge</option>
+                                                                <option value="trophy">Trophy</option>
+                                                                <option value="momento+certificate">Momento + Certificate</option>
+                                                                <option value="medal+certificate">Medal + Certificate</option>
+                                                                <option value="badge+certificate">Badge + Certificate</option>
+                                                                <option value="trophy+certificate">Trophy + Certificate</option> */}
                                                             </select>
                                                         </div>
                                                     ))}
@@ -1297,14 +1660,16 @@ export default function AdminPage({ onLogout }) {
                                                         >
                                                             <AlignLeft size={14} /> View
                                                         </button>
-                                                        <button
-                                                            className="btn btn-danger btn-sm admin-delete-btn"
-                                                            onClick={() => setDeleteTarget({ id: r.id, name: r.name, email: r.email })}
-                                                            title={`Delete ${r.name}`}
-                                                            id={`btn-delete-${r.id}`}
-                                                        >
-                                                            <Trash2 size={14} />
-                                                        </button>
+                                                        {activeTab !== 'approved' && (
+                                                            <button
+                                                                className="btn btn-danger btn-sm admin-delete-btn"
+                                                                onClick={() => setDeleteTarget({ id: r.id, name: r.name, email: r.email })}
+                                                                title={`Delete ${r.name}`}
+                                                                id={`btn-delete-${r.id}`}
+                                                            >
+                                                                <Trash2 size={14} />
+                                                            </button>
+                                                        )}
                                                     </div>
                                                 </td>
                                             </tr>
@@ -1383,6 +1748,215 @@ export default function AdminPage({ onLogout }) {
                                     <option value={100}>100</option>
                                 </select>
                             </div>
+                        </div>
+                    </div>
+                )}
+
+                {/* ── FACULTY MENTORS TAB ── */}
+                {activeTab === 'mentors' && (
+                    <div className="admin-card card">
+                        <div className="admin-card-header" style={{ marginBottom: 20 }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                <div>
+                                    <h2><UserPlus size={18} /> Faculty Mentors List</h2>
+                                    <p>Showing <strong>{facultyMentors.length}</strong> mentorship entries from <strong>{uniqueMentorCodes.size}</strong> unique faculty members.</p>
+                                </div>
+                                <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
+                                    <div className="admin-view-toggle">
+                                        <button 
+                                            className={`toggle-btn ${mentorView === 'all' ? 'active' : ''}`}
+                                            onClick={() => setMentorView('all')}
+                                        >
+                                            Detailed
+                                        </button>
+                                        <button 
+                                            className={`toggle-btn ${mentorView === 'unique' ? 'active' : ''}`}
+                                            onClick={() => setMentorView('unique')}
+                                        >
+                                            Unique Summary
+                                        </button>
+                                    </div>
+                                    <button className="btn btn-secondary btn-sm" onClick={() => {
+                                        if (mentorView === 'unique') {
+                                            const doc = new jsPDF('landscape');
+                                            doc.setFontSize(18);
+                                            doc.text('Faculty Mentors Recognition Summary', 14, 20);
+                                            
+                                            doc.setFontSize(10);
+                                            doc.setTextColor(100);
+                                            const summaryText = `Total Unique Mentors: ${uniqueMentorsList.length} | Total Student Projects Mentored: ${facultyMentors.length}`;
+                                            doc.text(summaryText, 14, 28);
+                                            doc.text(`Generated on: ${new Date().toLocaleString('en-IN')}`, 14, 34);
+
+                                            const tableColumn = ["#", "Faculty Name", "E-Code", "Students Mentored", "Categories", "Projects & Students"];
+                                            const tableRows = [];
+
+                                            uniqueMentorsList.forEach((u, idx) => {
+                                                const categories = [...new Set(u.mentorships.map(m => m.category))].join(', ');
+                                                const projects = u.mentorships.map(m => `${m.studentName}: ${m.projectTitle}`).join('\n');
+                                                tableRows.push([
+                                                    idx + 1,
+                                                    u.facultyName || 'N/A',
+                                                    u.facultyEcode || 'N/A',
+                                                    u.mentorships.length.toString(),
+                                                    categories,
+                                                    projects
+                                                ]);
+                                            });
+
+                                            autoTable(doc, {
+                                                startY: 42,
+                                                head: [tableColumn],
+                                                body: tableRows,
+                                                theme: 'grid',
+                                                headStyles: { fillColor: [26, 115, 232], textColor: [255, 255, 255], fontStyle: 'bold' },
+                                                alternateRowStyles: { fillColor: [248, 249, 250] },
+                                                styles: { fontSize: 9, cellPadding: 4, overflow: 'linebreak', valign: 'middle' },
+                                                columnStyles: {
+                                                    0: { cellWidth: 10, halign: 'center' },
+                                                    1: { cellWidth: 40, fontStyle: 'bold' },
+                                                    2: { cellWidth: 25 },
+                                                    3: { cellWidth: 30, halign: 'center', fontStyle: 'bold' },
+                                                    4: { cellWidth: 40 },
+                                                    5: { cellWidth: 'auto' }
+                                                }
+                                            });
+
+                                            doc.save(`Faculty_Mentor_Summary_${new Date().toISOString().split('T')[0]}.pdf`);
+                                        } else {
+                                            const dataToExport = facultyMentors.map(m => ({
+                                                'Faculty Name': m.facultyName,
+                                                'Faculty E-Code': m.facultyEcode,
+                                                'Project Title': m.projectTitle,
+                                                'Student Name': m.studentName,
+                                                'Category': m.category
+                                            }));
+                                            exportToCSV(dataToExport, `faculty_mentors_list_${new Date().toLocaleDateString()}.csv`);
+                                        }
+                                    }}>
+                                        <Download size={14} /> Export {mentorView === 'all' ? 'List' : 'Summary as PDF'}
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div className="admin-table-wrap">
+                            {mentorView === 'all' ? (
+                                <table className="admin-table">
+                                    <thead>
+                                        <tr>
+                                            <th className="admin-td-num">#</th>
+                                            <th>Faculty Name</th>
+                                            <th>Faculty E-Code</th>
+                                            <th style={{ minWidth: 200 }}>Title / Name</th>
+                                            <th>Nominated By (Student)</th>
+                                            <th>Nominated Category</th>
+                                            <th>Award / Grant</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {facultyMentors.length > 0 ? (
+                                            facultyMentors.map((m, idx) => (
+                                                <tr key={m.id} className="admin-row">
+                                                    <td className="admin-td-num">{idx + 1}</td>
+                                                    <td style={{ fontWeight: 600, color: '#202124' }}>{m.facultyName}</td>
+                                                    <td><span className="badge badge-secondary" style={{ background: '#f1f3f4', color: '#5f6368', border: '1px solid #dadce0' }}>{m.facultyEcode}</span></td>
+                                                    <td style={{ fontSize: '12px', color: '#5f6368', maxWidth: 250 }}>{m.projectTitle}</td>
+                                                    <td className="admin-td-name">{m.studentName}</td>
+                                                    <td>
+                                                        <span style={{ 
+                                                            padding: '2px 8px', background: '#e8f0fe', color: '#1967d2', 
+                                                            borderRadius: '12px', fontSize: '11px', fontWeight: 600
+                                                        }}>
+                                                            {m.category}
+                                                        </span>
+                                                    </td>
+                                                    <td>
+                                                        <select
+                                                            className="admin-select-sm"
+                                                            value={m.facultyAward || ''}
+                                                            onChange={(e) => handleFacultyAwardUpdate(m.regId, m.categoryIndex, e.target.value)}
+                                                            style={{
+                                                                fontSize: '11px',
+                                                                padding: '4px 6px',
+                                                                borderRadius: '4px',
+                                                                border: '1px solid #dadce0',
+                                                                background: m.facultyAward ? '#fffbf2' : '#fff',
+                                                                cursor: 'pointer',
+                                                                width: '100%'
+                                                            }}
+                                                        >
+                                                            <option value="">— Select Faculty Award —</option>
+                                                            <option value="certificate">Certificate</option>
+                                                            <option value="momento">Momento</option>
+                                                        </select>
+                                                    </td>
+                                                </tr>
+                                            ))
+                                        ) : (
+                                            <tr>
+                                                <td colSpan="7" style={{ textAlign: 'center', padding: '40px 0', color: '#5f6368' }}>
+                                                    <div style={{ marginBottom: 12 }}><AlertTriangle size={32} style={{ opacity: 0.3 }} /></div>
+                                                    No faculty mentors found in approved nominations.
+                                                </td>
+                                            </tr>
+                                        )}
+                                    </tbody>
+                                </table>
+                            ) : (
+                                <table className="admin-table">
+                                    <thead>
+                                        <tr>
+                                            <th className="admin-td-num">#</th>
+                                            <th>Faculty Name</th>
+                                            <th>Faculty E-Code</th>
+                                            <th>Total Students</th>
+                                            <th>Mentored Categories</th>
+                                            <th style={{ minWidth: 300 }}>Projects / Student Names</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {uniqueMentorsList.length > 0 ? (
+                                            uniqueMentorsList.map((m, idx) => (
+                                                <tr key={m.facultyEcode} className="admin-row">
+                                                    <td className="admin-td-num">{idx + 1}</td>
+                                                    <td style={{ fontWeight: 600, color: '#202124' }}>{m.facultyName}</td>
+                                                    <td><span className="badge badge-secondary" style={{ background: '#f1f3f4', color: '#5f6368', border: '1px solid #dadce0' }}>{m.facultyEcode}</span></td>
+                                                    <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{m.mentorships.length}</td>
+                                                    <td>
+                                                        <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                                                            {[...new Set(m.mentorships.map(x => x.category))].map(cat => (
+                                                                <span key={cat} style={{ 
+                                                                    padding: '2px 6px', background: '#f1f3f4', color: '#5f6368', 
+                                                                    borderRadius: '8px', fontSize: '10px', fontWeight: 600
+                                                                }}>
+                                                                    {cat}
+                                                                </span>
+                                                            ))}
+                                                        </div>
+                                                    </td>
+                                                    <td>
+                                                        <div style={{ fontSize: '11px', lineHeight: '1.4', color: '#5f6368' }}>
+                                                            {m.mentorships.map((ms, i) => (
+                                                                <div key={i} style={{ marginBottom: 4, borderBottom: i < m.mentorships.length -1 ? '1px solid #f1f3f4' : 'none', paddingBottom: 2 }}>
+                                                                    <strong>{ms.studentName}:</strong> {ms.projectTitle}
+                                                                </div>
+                                                            ))}
+                                                        </div>
+                                                    </td>
+                                                </tr>
+                                            ))
+                                        ) : (
+                                            <tr>
+                                                <td colSpan="6" style={{ textAlign: 'center', padding: '40px 0', color: '#5f6368' }}>
+                                                    <div style={{ marginBottom: 12 }}><AlertTriangle size={32} style={{ opacity: 0.3 }} /></div>
+                                                    No faculty mentors found.
+                                                </td>
+                                            </tr>
+                                        )}
+                                    </tbody>
+                                </table>
+                            )}
                         </div>
                     </div>
                 )}
@@ -1497,14 +2071,109 @@ export default function AdminPage({ onLogout }) {
                 {/* ── ANALYTICS TAB ── */}
                 {activeTab === 'analytics' && (
                     <div className="admin-card card">
-                        <div className="admin-table-toolbar" style={{ borderBottom: '1px solid #e8eaed', paddingBottom: 16 }}>
-                            <h2 style={{ fontSize: 18, margin: 0, fontWeight: 600, color: '#202124', display: 'flex', alignItems: 'center' }}>
-                                <BarChart2 size={20} style={{ marginRight: 8 }} /> Detailed Insights
-                            </h2>
-                        </div>
-                        <div style={{ padding: '0 24px 24px 24px' }}>
-                            <p style={{ color: '#5f6368', fontSize: 14, margin: '16px 0 24px 0' }}>Overview of category registrations cross-tabulated by cluster.</p>
-                            
+                        <div style={{ padding: '24px' }}>
+                            <div className="analytics-summary-title">
+                                <BarChart2 size={16} /> Category Application Insights
+                            </div>
+
+                            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '32px' }}>
+                                {[
+                                    { title: "Total Received", isApproved: false },
+                                    { title: "Approved Only", isApproved: true }
+                                ].map(({ title, isApproved }) => {
+                                    let filteredRegs = regs;
+                                    if (isApproved) {
+                                        filteredRegs = regs.filter(r => {
+                                            const glob = (r.evaluation_status || '').trim().toUpperCase();
+                                            const hasApprovedCat = Array.isArray(r.categories) && r.categories.some(c => (c.status || '').trim().toUpperCase() === 'APPROVED');
+                                            return glob === 'APPROVED' || hasApprovedCat;
+                                        });
+                                    }
+
+                                    const allCategoryEntries = filteredRegs.flatMap(r => {
+                                        if (!Array.isArray(r.categories)) return [];
+                                        if (!isApproved) return r.categories;
+                                        return r.categories.filter(c => 
+                                            (c.status || '').trim().toUpperCase() === 'APPROVED' || 
+                                            (r.evaluation_status || '').trim().toUpperCase() === 'APPROVED'
+                                        );
+                                    });
+                                    const totalCategoryApplications = allCategoryEntries.length;
+
+                                    const categoryStats = allCategories.map(cat => ({
+                                        ...cat,
+                                        count: allCategoryEntries.filter(c => (c.type || '').toLowerCase() === cat.id.toLowerCase()).length
+                                    }));
+
+                                    const knownCount = categoryStats.reduce((s, c) => s + c.count, 0);
+                                    const othersCount = totalCategoryApplications - knownCount;
+
+                                    return (
+                                        <div key={title}>
+                                            <h3 style={{ fontSize: 16, fontWeight: 600, color: '#3c4043', marginBottom: 16, display: 'flex', alignItems: 'center', gap: 6 }}> 
+                                                {isApproved ? <CheckCircle size={16} color="#1a73e8" /> : null} {title}
+                                            </h3>
+                                            <div className="category-stats-grid" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(140px, 1fr))' }}>
+                                                <div className="category-stat-card total-apps-card" style={{ cursor: 'default', background: isApproved ? '#1967d2' : undefined, borderColor: isApproved ? '#aecbfa' : undefined }}>
+                                                    <div className="category-stat-header">
+                                                        <div className="category-stat-icon-wrap" style={{ background: isApproved ? '#d2e3fc' : undefined }}>📊</div>
+                                                        <div className="category-stat-value" style={{ color: isApproved ? '#e8f0fe' : undefined }}>{totalCategoryApplications}</div>
+                                                    </div>
+                                                    <div className="category-stat-label">Total {isApproved ? 'Approved' : 'Nominations'}</div>
+                                                    <div className="category-stat-subtext">Sum of {isApproved ? 'approved' : 'all'} entries</div>
+                                                </div>
+
+                                                {categoryStats.map(cat => (
+                                                    <div key={cat.id} className="category-stat-card">
+                                                        <div className="category-stat-header">
+                                                            <div className="category-stat-icon-wrap">{cat.icon}</div>
+                                                            <div className="category-stat-value">{cat.count}</div>
+                                                        </div>
+                                                        <div className="category-stat-label">{cat.label}</div>
+                                                        <div className="category-stat-subtext">{isApproved ? 'Approved' : 'Registrations'}</div>
+                                                    </div>
+                                                ))}
+
+                                                {othersCount > 0 && (
+                                                    <div
+                                                        className="category-stat-card"
+                                                        style={{
+                                                            opacity: 1,
+                                                            border: '1.5px dashed #f29900',
+                                                            background: '#fffbf2',
+                                                            cursor: 'pointer'
+                                                        }}
+                                                        onClick={() => {
+                                                            setActiveTab(isApproved ? 'approved' : 'registrations');
+                                                            setCatFilter('misc');
+                                                            // Small delay to allow tab to switch
+                                                            setTimeout(() => {
+                                                                document.getElementById('filter-category')?.scrollIntoView({ behavior: 'smooth' });
+                                                            }, 100);
+                                                        }}
+                                                        title={`Click to view these ${isApproved ? 'approved ' : ''}entries`}
+                                                    >
+                                                        <div className="category-stat-header">
+                                                            <div className="category-stat-icon-wrap" style={{ background: '#fef3e2' }}>❓</div>
+                                                            <div className="category-stat-value" style={{ color: '#ea8600' }}>{othersCount}</div>
+                                                        </div>
+                                                        <div className="category-stat-label">Misc / Other</div>
+                                                        <div className="category-stat-subtext">Find uncategorized</div>
+                                                    </div>
+                                                )}
+                                            </div>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+
+                            <div className="admin-table-toolbar" style={{ borderBottom: '1px solid #e8eaed', paddingBottom: 16, paddingLeft: 0, paddingRight: 0, marginTop: 40 }}>
+                                <h2 style={{ fontSize: 18, margin: 0, fontWeight: 600, color: '#202124', display: 'flex', alignItems: 'center' }}>
+                                    <BarChart2 size={20} style={{ marginRight: 8 }} /> Cluster Cross-Tabulation
+                                </h2>
+                            </div>
+                            <p style={{ color: '#5f6368', fontSize: 14, margin: '16px 0 24px 0' }}>Detailed breakdown of category registrations across different student clusters.</p>
+
                             {(() => {
                                 const catIds = allCategories.map(c => c.id);
                                 const clustersToShow = uniqueClusters.length > 0 ? uniqueClusters : ['N/A'];
